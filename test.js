@@ -26,5 +26,6 @@ withFirefox(2828, profileLocation, async m => {
   fs.writeFileSync(`temp/transactions_${LAST4}.csv`, csv);
   console.log(csv);
   console.log(`got ${tx.length} transactions` + (tx.length ? `, ${tx[tx.length - 1].date} .. ${tx[0].date}` : ''));
-  await sleep(120000);
+  await sleep(3000);
 }, { firefox: firefoxLocation });
+

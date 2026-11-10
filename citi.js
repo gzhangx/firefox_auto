@@ -1,10 +1,10 @@
-const { setField, clickWhenReady, clickByScript, waitUntil, scrollToBottom } = require('./lib/webutil');
+const { dumpPage, setField, clickWhenReady, clickByScript, waitUntil, scrollToBottom } = require('./lib/webutil');
 const { sleep } = require('./lib/mdriver');
 
 const SEL = {
   user: '#username', password: '#password', signOn: '#signInBtn',
   accountTile: 'button[id$=TileBody]',                // dashboard account tiles (text contains last4)
-  timePeriod: '#timePeriodDropdownID',                // "Last 30 Days" dropdown on account page
+  timePeriod: '#ums-sf-dropdown, #timePeriodDropdownID, [aria-labelledby=sf-dropdown] button[role=combobox], ums-dropdown button[role=combobox]',                // "Last 30 Days" dropdown on account page
   txnRow: 'tr.transaction-row.desktop',               // one per transaction (mobile dupes excluded)
 };
 
@@ -25,9 +25,20 @@ function periodRank(t) {
 }
 
 async function openAccount(m, last4) {
-  await waitUntil(m, `return [...document.querySelectorAll(arguments[0])].some(e=>e.textContent.includes(arguments[1]))`, 60000, [SEL.accountTile, last4]);
+  try {
+    await waitUntil(m, `return [...document.querySelectorAll(arguments[0])].some(e=>e.textContent.includes(arguments[1]))`, 60000, [SEL.accountTile, last4]);
+  } catch (e) {
+    const info = await dumpPage(m, 'no_account_tile');
+    throw new Error(`account ending ${last4} not found after login; page: ${info.url} (${info.title}); see temp\\no_account_tile.png`);
+  }
   await clickByScript(m, `return [...document.querySelectorAll(arguments[0])].find(e=>e.textContent.includes(arguments[1]))`, [SEL.accountTile, last4]);
-  await waitUntil(m, `return document.querySelector(arguments[0]) && document.querySelector(arguments[1])`, 60000, [SEL.timePeriod, SEL.txnRow]);
+  try {
+    await waitUntil(m, `return document.querySelector(arguments[0]) && document.querySelector(arguments[1])`, 60000, [SEL.timePeriod, SEL.txnRow]);
+  } catch (e) {
+    const info = await dumpPage(m, 'no_txn_table');
+    const has = await m.js('return [!!document.querySelector(arguments[0]), document.querySelectorAll(arguments[1]).length]', [SEL.timePeriod, SEL.txnRow]);
+    throw new Error(`transactions table not shown for ${last4}; timePeriod=${has[0]} rows=${has[1]}; page: ${info.url} (${info.title}); see temp\\no_txn_table.png`);
+  }
 }
 
 // Pick the longest available time period. Returns the chosen label (and all labels).
@@ -35,11 +46,11 @@ async function selectLongestPeriod(m) {
   const rangeText = await m.js('const t=document.body.innerText.match(/Results for:[^\\n]*/); return t && t[0]');
   await clickByScript(m, `return document.querySelector(arguments[0])`, [SEL.timePeriod]);
   await sleep(1500);
-  const opts = await m.js(`const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<4&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option],li,button')].filter(e=>e!==b&&e.offsetParent&&e.textContent.trim()); if(o.length) return o.map(e=>e.textContent.trim());} return [];`, [SEL.timePeriod]);
+  const opts = await m.js(`const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<6&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option]')].filter(e=>e!==b&&e.textContent.trim()); if(o.length) return o.map(e=>e.textContent.trim());} return [];`, [SEL.timePeriod]);
   let best = null;
   for (const o of opts) if (periodRank(o) > (best ? periodRank(best) : 0)) best = o;
   if (!best) { await m.js('document.body.click()'); return { chosen: null, options: opts }; }
-  await clickByScript(m, `const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<4&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option],li,button')].find(e=>e!==b&&e.offsetParent&&e.textContent.trim()===arguments[1]); if(o) return o;} return null;`, [SEL.timePeriod, best]);
+  await clickByScript(m, `const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<6&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option]')].find(e=>e!==b&&e.textContent.trim()===arguments[1]); if(o) return o;} return null;`, [SEL.timePeriod, best]);
   // wait for the table to refresh: Results header changes, then row count stable (max ~60s)
   const before = rangeText;
   await waitUntil(m, 'const t=document.body.innerText.match(/Results for:[^\\n]*/); return t && t[0] !== arguments[0]', 30000, [before]).catch(() => {});
@@ -68,7 +79,7 @@ async function getTransactions(m, last4) {
   let prev = -1;
   for (let i = 0; i < 30; i++) {
     await scrollToBottom(m); await sleep(3000);
-    await clickByScript(m, `return [...document.querySelectorAll('button,a')].find(e=>e.offsetParent&&/^(show|load|view|see) more/i.test(e.textContent.trim()))`);
+    await clickByScript(m, `const leaf=[...document.querySelectorAll('button,a,[role=button],span,div')].filter(e=>/^(show all transactions|load more transactions|(show|load|view|see) more)$/i.test(e.textContent.trim())); leaf.sort((x,y)=>/show all/i.test(y.textContent)-/show all/i.test(x.textContent)); const e=leaf[0]; return e ? (e.closest('button,a,[role=button]')||e) : null`);
     const n = await m.js(`return document.querySelectorAll(arguments[0]).length`, [SEL.txnRow]);
     if (n === prev) break; prev = n;
   }
@@ -79,3 +90,8 @@ async function getTransactions(m, last4) {
 }
 
 module.exports = { login, getTransactions, openAccount, selectLongestPeriod, readRows, SEL };
+
+
+
+
+
