@@ -1,5 +1,6 @@
 const { dumpPage, setField, clickWhenReady, clickByScript, waitUntil, scrollToBottom } = require('./lib/webutil');
 const { sleep } = require('./lib/mdriver');
+const log = (...a) => console.log(new Date().toLocaleTimeString(), '[citi]', ...a);
 
 const SEL = {
   user: '#username', password: '#password', signOn: '#signInBtn',
@@ -9,6 +10,7 @@ const SEL = {
 };
 
 async function login(m, userId, password) {
+  log('signing in');
   await setField(m, SEL.user, userId);
   await setField(m, SEL.password, password);
   await clickWhenReady(m, SEL.signOn);
@@ -25,13 +27,16 @@ function periodRank(t) {
 }
 
 async function openAccount(m, last4) {
+  log('waiting for dashboard tile ending', last4);
   try {
     await waitUntil(m, `return [...document.querySelectorAll(arguments[0])].some(e=>e.textContent.includes(arguments[1]))`, 60000, [SEL.accountTile, last4]);
   } catch (e) {
     const info = await dumpPage(m, 'no_account_tile');
     throw new Error(`account ending ${last4} not found after login; page: ${info.url} (${info.title}); see temp\\no_account_tile.png`);
   }
+  log('found tile, opening account', last4);
   await clickByScript(m, `return [...document.querySelectorAll(arguments[0])].find(e=>e.textContent.includes(arguments[1]))`, [SEL.accountTile, last4]);
+  log('waiting for transactions table');
   try {
     await waitUntil(m, `return document.querySelector(arguments[0]) && document.querySelector(arguments[1])`, 60000, [SEL.timePeriod, SEL.txnRow]);
   } catch (e) {
@@ -47,15 +52,18 @@ async function selectLongestPeriod(m) {
   await clickByScript(m, `return document.querySelector(arguments[0])`, [SEL.timePeriod]);
   await sleep(1500);
   const opts = await m.js(`const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<6&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option]')].filter(e=>e!==b&&e.textContent.trim()); if(o.length) return o.map(e=>e.textContent.trim());} return [];`, [SEL.timePeriod]);
+  log('period options:', opts.join(' | '));
   let best = null;
   for (const o of opts) if (periodRank(o) > (best ? periodRank(best) : 0)) best = o;
   if (!best) { await m.js('document.body.click()'); return { chosen: null, options: opts }; }
   await clickByScript(m, `const b=document.querySelector(arguments[0]); let c=b.parentElement; for(let i=0;i<6&&c;i++,c=c.parentElement){const o=[...c.querySelectorAll('[role=option]')].find(e=>e!==b&&e.textContent.trim()===arguments[1]); if(o) return o;} return null;`, [SEL.timePeriod, best]);
   // wait for the table to refresh: Results header changes, then row count stable (max ~60s)
+  log('selected period:', best, '- waiting for table to reload');
   const before = rangeText;
   await waitUntil(m, 'const t=document.body.innerText.match(/Results for:[^\\n]*/); return t && t[0] !== arguments[0]', 30000, [before]).catch(() => {});
   let last = -1, same = 0;
   for (let i = 0; i < 45 && same < 4; i++) { await sleep(1000); const n = await m.js('return document.querySelectorAll(arguments[0]).length', [SEL.txnRow]); same = n === last ? same + 1 : 0; last = n; }
+  log('table settled with', last, 'rows');
   return { chosen: best, options: opts };
 }
 
@@ -79,17 +87,24 @@ async function getTransactions(m, last4) {
   let prev = -1;
   for (let i = 0; i < 30; i++) {
     await scrollToBottom(m); await sleep(3000);
-    await clickByScript(m, `const leaf=[...document.querySelectorAll('button,a,[role=button],span,div')].filter(e=>/^(show all transactions|load more transactions|(show|load|view|see) more)$/i.test(e.textContent.trim())); leaf.sort((x,y)=>/show all/i.test(y.textContent)-/show all/i.test(x.textContent)); const e=leaf[0]; return e ? (e.closest('button,a,[role=button]')||e) : null`);
+    log('pass', i + 1, '- looking for Show All / Load More');
+    const clicked = await clickByScript(m, `const leaf=[...document.querySelectorAll('button,a,[role=button],span,div')].filter(e=>/^(show all transactions|load more transactions|(show|load|view|see) more)$/i.test(e.textContent.trim())); leaf.sort((x,y)=>/show all/i.test(y.textContent)-/show all/i.test(x.textContent)); const e=leaf[0]; return e ? (e.closest('button,a,[role=button]')||e) : null`);
+    log(clicked ? 'clicked Show All / Load More' : 'no Show All / Load More link');
     const n = await m.js(`return document.querySelectorAll(arguments[0]).length`, [SEL.txnRow]);
-    if (n === prev) break; prev = n;
+    log('rows now:', n);
+    if (n === prev) { log('no new rows, done loading'); break; } prev = n;
   }
   const range = await m.js(`const t=document.body.innerText.match(/Results for:[^\\n]*/); return t&&t[0]`);
+  log('reading rows');
   const rows = await readRows(m);
+  log('parsed', rows.length, 'transactions');
   rows.period = period; rows.range = range;
   return rows;
 }
 
 module.exports = { login, getTransactions, openAccount, selectLongestPeriod, readRows, SEL };
+
+
 
 
 
