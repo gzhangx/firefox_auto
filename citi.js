@@ -4,7 +4,7 @@ const log = (...a) => console.log(new Date().toLocaleTimeString(), '[citi]', ...
 
 const SEL = {
   user: '#username', password: '#password', signOn: '#signInBtn',
-  accountTile: 'button[id$=TileBody]',                // dashboard account tiles (text contains last4)
+  accountTile: 'button.account-selector, button[id$=TileBody]', // left-side account tiles, discovered at runtime
   timePeriod: '#ums-sf-dropdown, #timePeriodDropdownID, [aria-labelledby=sf-dropdown] button[role=combobox], ums-dropdown button[role=combobox]',                // "Last 30 Days" dropdown on account page
   txnRow: 'tr.transaction-row.desktop',               // one per transaction (mobile dupes excluded)
 };
@@ -14,6 +14,32 @@ async function login(m, userId, password) {
   await setField(m, SEL.user, userId);
   await setField(m, SEL.password, password);
   await clickWhenReady(m, SEL.signOn);
+}
+
+async function dismissPopups(m) {
+  for (const label of ['Remind Me Later', 'No Thanks', 'Not Now', 'Close']) {
+    await clickByScript(m, `return [...document.querySelectorAll('button,a,[role=button]')].find(e => (e.innerText || '').trim() === arguments[0])`, [label]);
+  }
+}
+
+function accountType(name, id) {
+  const n = String(name || '').toLowerCase();
+  if (n.includes('checking')) return 'checking';
+  if (n.includes('saving')) return 'savings';
+  if (String(id || '').startsWith('card') || /card|visa|mastercard/.test(n)) return 'card';
+  return n.replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '') || 'account';
+}
+
+async function listAccounts(m) {
+  await waitUntil(m, `return document.querySelectorAll(arguments[0]).length > 0`, 60000, [SEL.accountTile]);
+  const found = await m.js(`return [...document.querySelectorAll(arguments[0])].map(b => {
+    const lines = b.innerText.split('\\n').map(s => s.trim()).filter(Boolean);
+    const text = lines.join(' ');
+    const num = (text.match(/[–-]\\s*(\\d{4})\\b/) || [])[1] || '';
+    return { id: b.id, name: lines[0] || '', number: num, text };
+  }).filter(a => a.id && a.number)`, [SEL.accountTile]);
+  const seen = new Set();
+  return found.filter(a => !seen.has(a.id) && seen.add(a.id)).map(a => ({ ...a, type: accountType(a.name, a.id) }));
 }
 
 // rank time-period options: longest first; ignore custom/date-range
@@ -36,18 +62,31 @@ async function openAccount(m, last4) {
   }
   log('found tile, opening account', last4);
   await clickByScript(m, `return [...document.querySelectorAll(arguments[0])].find(e=>e.textContent.includes(arguments[1]))`, [SEL.accountTile, last4]);
+  await waitForTransactions(m, last4);
+}
+
+async function openAccountById(m, id) {
+  log('opening account', id);
+  const clicked = await clickByScript(m, `return document.getElementById(arguments[0])`, [id]);
+  if (!clicked) throw new Error('account tile not found: ' + id);
+  await waitForTransactions(m, id);
+}
+
+async function waitForTransactions(m, label) {
   log('waiting for transactions table');
   try {
-    await waitUntil(m, `return document.querySelector(arguments[0]) && document.querySelector(arguments[1])`, 60000, [SEL.timePeriod, SEL.txnRow]);
+    await waitUntil(m, `return document.querySelector(arguments[0]) || document.querySelector(arguments[1]) || /no transactions|no activity/i.test(document.body.innerText)`, 60000, [SEL.timePeriod, SEL.txnRow]);
   } catch (e) {
     const info = await dumpPage(m, 'no_txn_table');
     const has = await m.js('return [!!document.querySelector(arguments[0]), document.querySelectorAll(arguments[1]).length]', [SEL.timePeriod, SEL.txnRow]);
-    throw new Error(`transactions table not shown for ${last4}; timePeriod=${has[0]} rows=${has[1]}; page: ${info.url} (${info.title}); see temp\\no_txn_table.png`);
+    throw new Error(`transactions table not shown for ${label}; timePeriod=${has[0]} rows=${has[1]}; page: ${info.url} (${info.title}); see temp\\no_txn_table.png`);
   }
 }
 
 // Pick the longest available time period. Returns the chosen label (and all labels).
 async function selectLongestPeriod(m) {
+  const hasPeriod = await m.js('return !!document.querySelector(arguments[0])', [SEL.timePeriod]);
+  if (!hasPeriod) return { chosen: null, options: [] };
   const rangeText = await m.js('const t=document.body.innerText.match(/Results for:[^\\n]*/); return t && t[0]');
   await clickByScript(m, `return document.querySelector(arguments[0])`, [SEL.timePeriod]);
   await sleep(1500);
@@ -62,12 +101,13 @@ async function selectLongestPeriod(m) {
   const before = rangeText;
   await waitUntil(m, 'const t=document.body.innerText.match(/Results for:[^\\n]*/); return t && t[0] !== arguments[0]', 30000, [before]).catch(() => {});
   let last = -1, same = 0;
-  for (let i = 0; i < 45 && same < 4; i++) { await sleep(1000); const n = await m.js('return document.querySelectorAll(arguments[0]).length', [SEL.txnRow]); same = n === last ? same + 1 : 0; last = n; }
+  for (let i = 0; i < 45 && same < 4; i++) { await sleep(1000); const n = await m.js(`return document.querySelectorAll(arguments[0]).length || document.querySelectorAll('tr.transaction-row:not(.mobile)').length`, [SEL.txnRow]); same = n === last ? same + 1 : 0; last = n; }
   log('table settled with', last, 'rows');
   return { chosen: best, options: opts };
 }
 
 async function readRows(m) {
+  const rowSel = await m.js(`return document.querySelectorAll(arguments[0]).length ? arguments[0] : 'tr.transaction-row:not(.mobile)'`, [SEL.txnRow]);
   return m.js(`return [...document.querySelectorAll(arguments[0])].map(r=>{
     const td=[...r.querySelectorAll('td')].map(t=>t.innerText.trim());
     const amtIdx=td.findIndex(t=>/^-?\\$[\\d,]+\\.\\d\\d$/.test(t));
@@ -77,12 +117,10 @@ async function readRows(m) {
     const after=amtIdx>=0?(td[amtIdx+1]||''):'';
     const pending=r.classList.contains('pending');
     return {date, description, amount, status: pending?'Pending':'Posted', balance: /\\$/.test(after)?parseFloat(after.replace(/[$,]/g,'')):null};
-  }).filter(x=>x.date||x.description)`, [SEL.txnRow]);
+  }).filter(x=>x.date||x.description)`, [rowSel]);
 }
 
-// After login: open account ending in last4, widen period to max, load everything, return rows.
-async function getTransactions(m, last4) {
-  await openAccount(m, last4);
+async function loadTransactions(m) {
   const period = await selectLongestPeriod(m);
   let prev = -1;
   for (let i = 0; i < 30; i++) {
@@ -90,7 +128,7 @@ async function getTransactions(m, last4) {
     log('pass', i + 1, '- looking for Show All / Load More');
     const clicked = await clickByScript(m, `const leaf=[...document.querySelectorAll('button,a,[role=button],span,div')].filter(e=>/^(show all transactions|load more transactions|(show|load|view|see) more)$/i.test(e.textContent.trim())); leaf.sort((x,y)=>/show all/i.test(y.textContent)-/show all/i.test(x.textContent)); const e=leaf[0]; return e ? (e.closest('button,a,[role=button]')||e) : null`);
     log(clicked ? 'clicked Show All / Load More' : 'no Show All / Load More link');
-    const n = await m.js(`return document.querySelectorAll(arguments[0]).length`, [SEL.txnRow]);
+    const n = await m.js(`return document.querySelectorAll(arguments[0]).length || document.querySelectorAll('tr.transaction-row:not(.mobile)').length`, [SEL.txnRow]);
     log('rows now:', n);
     if (n === prev) { log('no new rows, done loading'); break; } prev = n;
   }
@@ -102,7 +140,19 @@ async function getTransactions(m, last4) {
   return rows;
 }
 
-module.exports = { login, getTransactions, openAccount, selectLongestPeriod, readRows, SEL };
+// After login: open account ending in last4, widen period to max, load everything, return rows.
+async function getTransactions(m, last4) {
+  await openAccount(m, last4);
+  return loadTransactions(m);
+}
+
+async function getAccountTransactions(m, account) {
+  await dismissPopups(m);
+  await openAccountById(m, account.id);
+  return loadTransactions(m);
+}
+
+module.exports = { login, getTransactions, getAccountTransactions, listAccounts, dismissPopups, openAccount, selectLongestPeriod, readRows, SEL };
 
 
 
